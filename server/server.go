@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/security/intel"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -240,6 +241,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// the console setup token (or apply ARTEX_ADMIN_PASSWORD) before any request.
 	s.bootstrapAuth()
 	s.initSideQuestions()
+	intelRoot := strings.TrimSpace(os.Getenv(intel.FileSourceRootEnv))
+	if intelRoot == "" {
+		intelRoot = filepath.Join(dataDir, "intel-feeds")
+	}
+	if err := os.MkdirAll(intelRoot, 0o750); err != nil {
+		log.Printf("[intel] file-source root %s: %v", intelRoot, err)
+	} else {
+		intel.SetFileSourceRoot(intelRoot)
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()

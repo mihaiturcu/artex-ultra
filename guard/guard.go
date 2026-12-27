@@ -39,10 +39,10 @@ type Guard struct {
 	audit       []AuditEntry
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
-	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
-	risk        RiskAssessor           // optional; nil disables §2.4 risk assessment
-	events      *audit.Recorder        // optional; nil disables C03 behaviour events
-	taint       *policy.Taint          // optional; shared untrusted-content tracker
+	interceptor interceptLayer  // optional; nil disables user-configured rules
+	risk        RiskAssessor    // optional; nil disables §2.4 risk assessment
+	events      *audit.Recorder // optional; nil disables C03 behaviour events
+	taint       *policy.Taint   // optional; shared untrusted-content tracker
 	// egressEnforce / egressAllowsAll mirror the outbound policy so a tool that
 	// bypasses the proxy choke point can be refused instead of silently leaking.
 	egressEnforce   atomic.Bool
@@ -60,10 +60,20 @@ type Guard struct {
 // tasks where the Interceptor is not yet available).
 func New() *Guard { return newGuard(nil) }
 
+// interceptLayer is the intercept surface the guard needs. *intercept.Interceptor
+// implements it; tests can supply a fake without a database.
+type interceptLayer interface {
+	IsToolEnabled(name string) bool
+	Match(toolName string, input []byte) (intercept.Decision, bool)
+	Judge(ctx context.Context, tool string, arguments json.RawMessage) (intercept.Decision, bool)
+	HandleAsk(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte) bool
+	Log(ctx context.Context, convID int64, dec intercept.Decision, toolName string, input []byte, status string)
+}
+
 // NewWithInterceptor creates a Guard with user-configured intercept rules.
 func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
 
-func newGuard(ic *intercept.Interceptor) *Guard {
+func newGuard(ic interceptLayer) *Guard {
 	g := &Guard{attrib: map[string]int{}, interceptor: ic}
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
@@ -185,6 +195,14 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		return g.block(ev.ToolName,
 			systemBlockMessage("出站白名单强制生效时，nc/ssh/dig 等非 HTTP 工具会绕过记录代理，已拒绝。"), "")
 	}
+	// Deny rules are a hard gate. Evaluate them before any risk-assessment
+	// approval path so a human "allow" cannot skip a matching deny.
+	if res, denied := g.enforceDenyRules(ctx, ev); denied {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
+			"reason": truncate(res.Message, 300),
+		})
+		return res
+	}
 	if res, decided := g.assessRisk(ctx, ev); decided {
 		if res.Decision == "block" {
 			g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{
@@ -275,7 +293,9 @@ func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, boo
 		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
 			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), ""), true
 		}
-		return hook.Result{}, true
+		// Approval is not a bypass: deny rules still have to run. Returning
+		// decided=false lets applyIntercept enforce them after the human says yes.
+		return hook.Result{}, false
 	case "restrict":
 		// Medium: allow only tools known to be read-only. An unfamiliar tool (a
 		// third-party MCP write, a plugin call) is treated as a side effect, because
@@ -315,6 +335,24 @@ func isSideEffectTool(tool string) bool {
 		return true
 	}
 	return false
+}
+
+// enforceDenyRules evaluates intercept deny rules only. It is called before any
+// human-approval early return so a matching deny cannot be skipped by approval.
+func (g *Guard) enforceDenyRules(ctx context.Context, ev hook.Event) (hook.Result, bool) {
+	if g.interceptor == nil {
+		return hook.Result{}, false
+	}
+	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+		return hook.Result{}, false
+	}
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
+	if !matched || dec.Action != "deny" {
+		return hook.Result{}, false
+	}
+	g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+	return g.block(ev.ToolName, systemBlockMessage(dec.Message), ""), true
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
