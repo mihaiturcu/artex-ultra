@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,14 +43,32 @@ type FetchOptions struct {
 	AuthToken string
 }
 
+var fetchTransport = func() *http.Transport {
+	t, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t = &http.Transport{}
+	} else {
+		t = t.Clone()
+	}
+	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalFetchDial}).DialContext
+	return t
+}()
+
 var fetchClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout:   30 * time.Second,
+	Transport: fetchTransport,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
 		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 			return fmt.Errorf("redirect to unsupported scheme %q", req.URL.Scheme)
+		}
+		if err := validateFetchURL(req.URL); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
 		}
 		return nil
 	},
@@ -108,7 +127,11 @@ func FetchWithOptions(ctx context.Context, sourceType, uri, formatHint string, o
 }
 
 func readFileLimited(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	resolved, err := resolveFileSourcePath(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +150,9 @@ func fetchHTTP(ctx context.Context, rawURL, accept, authToken string) ([]byte, s
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, "", fmt.Errorf("feed URL must be absolute http(s)")
+	}
+	if err := validateFetchURL(u); err != nil {
+		return nil, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -167,6 +193,9 @@ func fetchTaxii(ctx context.Context, rawURL string, since time.Time, authToken s
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("TAXII URL must be absolute http(s)")
+	}
+	if err := validateFetchURL(u); err != nil {
+		return nil, err
 	}
 	objects := []json.RawMessage{}
 	next := ""
@@ -227,6 +256,9 @@ func fetchMisp(ctx context.Context, rawURL string, since time.Time, apiKey strin
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("MISP URL must be absolute http(s)")
+	}
+	if err := validateFetchURL(u); err != nil {
+		return nil, err
 	}
 	// Accept either the instance root or a restSearch endpoint; the root form is
 	// what operators usually paste.
@@ -336,6 +368,9 @@ func DiscoverTaxiiCollections(ctx context.Context, baseURL, authToken string) ([
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
 		return nil, fmt.Errorf("TAXII base URL must be absolute http(s)")
 	}
+	if err := validateFetchURL(base); err != nil {
+		return nil, err
+	}
 	auth := ""
 	if authToken != "" {
 		auth = "Bearer " + authToken
@@ -371,9 +406,15 @@ func DiscoverTaxiiCollections(ctx context.Context, baseURL, authToken string) ([
 	}
 	out := []TaxiiCollection{}
 	for _, root := range roots {
-		rootURL, err := url.Parse(strings.TrimSpace(root))
-		if err != nil || (rootURL.Scheme != "http" && rootURL.Scheme != "https") {
-			continue
+		rootURL, err := resolveAgainst(base, root)
+		if err != nil || (rootURL.Scheme != "http" && rootURL.Scheme != "https") || rootURL.Host == "" {
+			return nil, fmt.Errorf("TAXII api_root %q is not an absolute http(s) URL", root)
+		}
+		if !sameOrigin(base, rootURL) {
+			return nil, fmt.Errorf("TAXII api_root %q is cross-origin and will not receive the Bearer token", rootURL.Redacted())
+		}
+		if err := validateFetchURL(rootURL); err != nil {
+			return nil, err
 		}
 		collections := *rootURL
 		collections.Path = strings.TrimSuffix(collections.Path, "/") + "/collections/"

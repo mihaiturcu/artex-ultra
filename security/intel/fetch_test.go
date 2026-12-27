@@ -102,6 +102,8 @@ func TestFetchFileAndRejectsBadScheme(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`rule Demo { condition: true }`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	SetFileSourceRoot(dir)
+	t.Cleanup(func() { SetFileSourceRoot("") })
 	res, err := Fetch(context.Background(), "file", path, "auto")
 	if err != nil || res.Format != "yara" {
 		t.Fatalf("file fetch: %+v err=%v", res, err)

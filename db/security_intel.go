@@ -192,6 +192,9 @@ func validateSecuritySource(in *SecuritySourceInput) error {
 		if in.SourceURI == "" || !strings.HasPrefix(in.SourceURI, "/") {
 			return fmt.Errorf("source_uri must be an absolute path for file sources")
 		}
+		if err := intel.ValidateFileSourcePath(in.SourceURI); err != nil {
+			return fmt.Errorf("source_uri is not a safe file path: %w", err)
+		}
 	case "git":
 		// git is upload-only for now; an empty URI is allowed so a placeholder
 		// entry can be created and the real repository recorded later.

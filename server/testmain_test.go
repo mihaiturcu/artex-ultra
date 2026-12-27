@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/intel"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -31,6 +32,9 @@ func TestMain(m *testing.M) {
 	// Production defaults to English (config.DefaultLanguage); individual tests
 	// that need another language set it explicitly (t.Setenv / the settings table).
 	os.Setenv("ARTEX_LANG", "ko")
+	// Intel pull tests fetch from httptest servers on 127.0.0.1. The SSRF guard
+	// rejects loopback unless this opt-in is set.
+	os.Setenv(intel.AllowLocalFetchEnv, "1")
 
 	dsn, _, err := db.DSN()
 	if err != nil {

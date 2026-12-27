@@ -6,20 +6,39 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
 
-// Repo 是发布源。写死而不是做成配置项：更新源可配等于给任何能改配置的人一条
-// 远程代码执行通道，对一个渗透测试平台来说这个口子开不得。
-//
-// Autumn-27/artex 已不可达（GitHub 返回 404），自更新链路因此一直是坏的。
-// 本仓库自身的发行版发布在 jiwoochris/artex-global，与 docker-compose.yml 里
-// 的镜像源一致；这里改为指向它。
-const Repo = "jiwoochris/artex-global"
+// DefaultRepo is this fork's release source. Self-update must never pull
+// binaries from jiwoochris/artex-global.
+const DefaultRepo = "mihaiturcu/artex-ultra"
 
-// latestURL 是 GitHub 的"最新正式版"接口。它会自动跳过 prerelease 和 draft。
-const latestURL = "https://api.github.com/repos/" + Repo + "/releases/latest"
+// UpdateRepoEnv optionally overrides DefaultRepo. The upstream global edition
+// slug is ignored even when set, so a leftover config cannot redirect updates.
+const UpdateRepoEnv = "ARTEX_UPDATE_REPO"
+
+const blockedUpdateRepo = "jiwoochris/artex-global"
+
+// Repo is the default release source kept for callers that still read the
+// package-level name. Prefer ReleaseRepo(), which honours a safe override.
+const Repo = DefaultRepo
+
+// ReleaseRepo returns the GitHub owner/name used for self-update.
+func ReleaseRepo() string {
+	repo := strings.TrimSpace(os.Getenv(UpdateRepoEnv))
+	if repo == "" || strings.EqualFold(repo, blockedUpdateRepo) {
+		return DefaultRepo
+	}
+	return repo
+}
+
+// latestReleaseURL is GitHub's "latest stable release" endpoint. It skips
+// prereleases and drafts.
+func latestReleaseURL() string {
+	return "https://api.github.com/repos/" + ReleaseRepo() + "/releases/latest"
+}
 
 // allowedHosts 限定升级链路能访问的域名。配合下面的 checkRedirect，
 // 任何一跳被重定向到名单外的主机都会直接失败——这是防止 DNS 污染 / 中间人
@@ -90,7 +109,7 @@ func checkURL(u *url.URL) error {
 
 // FetchLatest 查询最新正式版。
 func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestReleaseURL(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +130,7 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 		// 未认证的 GitHub API 是每 IP 每小时 60 次，共用出口 IP 时很容易撞上。
 		return nil, fmt.Errorf("GitHub API 요청 제한에 걸렸습니다(시간당 60회). 잠시 후 다시 시도하세요")
 	case resp.StatusCode == http.StatusNotFound:
-		return nil, fmt.Errorf("저장소 %s 에 아직 정식 릴리스가 없습니다", Repo)
+		return nil, fmt.Errorf("저장소 %s 에 아직 정식 릴리스가 없습니다", ReleaseRepo())
 	case resp.StatusCode != http.StatusOK:
 		return nil, fmt.Errorf("GitHub 응답 코드 %d", resp.StatusCode)
 	}
